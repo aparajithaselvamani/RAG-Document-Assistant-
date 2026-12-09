@@ -980,3 +980,102 @@ def test_retrieve_context_reranks_a_wider_candidate_pool(monkeypatch: object) ->
     assert store.k >= reranker_module.RERANK_CANDIDATES > plain_pool
     assert [doc.page_content for doc, _ in plain] == [chunks[1].page_content]
     assert [doc.page_content for doc, _ in reranked] == [chunks[0].page_content]
+
+
+# ---------------------------------------------------------------------------
+# Unified evaluation suite: one consolidated report over precision, recall,
+# faithfulness and latency, built on top of the existing evaluation helpers.
+# ---------------------------------------------------------------------------
+from evaluation import evaluate_all  # noqa: E402
+
+
+class _FakeEvalVectorStore:
+    """Minimal vector store stand-in: only `.embeddings` is read by evaluate_all
+    when scoring faithfulness; retrieval itself is monkeypatched per test."""
+
+    embeddings = FakeFaithfulnessEmbeddings()
+
+
+def test_evaluate_all_case_reports_precision_recall_and_latency(monkeypatch: object) -> None:
+    expected_doc = Document(page_content="Semantic search uses vector similarity.", metadata={"source": "search_methods.txt"})
+    noisy_doc = Document(page_content="Embeddings convert text into vectors.", metadata={"source": "embeddings_and_chroma.txt"})
+    monkeypatch.setattr(app, "retrieve_context", lambda *_, **_kwargs: ("semantic search", [], [], [(expected_doc, 0.9), (noisy_doc, 0.4)]))
+    case = {"id": "direct_02", "question": "What is semantic search?", "expected_source": "search_methods.txt", "expected_answer_keywords": ["vector similarity"]}
+
+    row = evaluate_all.evaluate_case(_FakeEvalVectorStore(), case, with_generation=False)
+
+    assert row["answerable"] is True
+    assert row["recall"] == 1.0
+    assert row["precision"] == 0.5  # 1 of 2 retrieved passages is from the expected source
+    assert row["noisy"] is True
+    assert row["answer_in_context"] is True
+    assert row["retrieval_ms"] >= 0.0
+    assert "faithfulness" not in row  # retrieval-only run never calls generate_answer
+
+
+def test_evaluate_all_case_marks_unsupported_question_rejected(monkeypatch: object) -> None:
+    monkeypatch.setattr(app, "retrieve_context", lambda *_, **_kwargs: ("capital of France", [], [], []))
+    case = {"id": "no_info_01", "question": "What is the capital of France?", "expected_source": None, "expected_answer_keywords": []}
+
+    row = evaluate_all.evaluate_case(_FakeEvalVectorStore(), case, with_generation=False)
+
+    assert row["answerable"] is False
+    assert row["rejected"] is True
+
+
+def test_evaluate_all_with_generation_scores_faithfulness_and_timing(monkeypatch: object) -> None:
+    expected_doc = Document(page_content="Semantic search uses vector similarity to find conceptually related passages.", metadata={"source": "search_methods.txt"})
+    monkeypatch.setattr(app, "retrieve_context", lambda *_, **_kwargs: ("semantic search", [], [], [(expected_doc, 0.9)]))
+    monkeypatch.setattr(app, "generate_answer", lambda *_args, **_kwargs: "Semantic search uses vector similarity to find conceptually related passages.")
+    case = {"id": "direct_02", "question": "What is semantic search?", "expected_source": "search_methods.txt", "expected_answer_keywords": ["vector similarity"]}
+
+    row = evaluate_all.evaluate_case(_FakeEvalVectorStore(), case, with_generation=True)
+
+    assert row["faithfulness"] == "SUPPORTED"
+    assert row["generation_failed"] is False
+    assert row["generation_ms"] >= 0.0
+
+
+def test_evaluate_all_with_generation_flags_fallback_as_generation_failed(monkeypatch: object) -> None:
+    expected_doc = Document(page_content="Semantic search uses vector similarity.", metadata={"source": "search_methods.txt"})
+    monkeypatch.setattr(app, "retrieve_context", lambda *_, **_kwargs: ("semantic search", [], [], [(expected_doc, 0.9)]))
+    monkeypatch.setattr(app, "generate_answer", lambda *_args, **_kwargs: app.NO_INFORMATION_RESPONSE)
+    case = {"id": "direct_02", "question": "What is semantic search?", "expected_source": "search_methods.txt", "expected_answer_keywords": ["vector similarity"]}
+
+    row = evaluate_all.evaluate_case(_FakeEvalVectorStore(), case, with_generation=True)
+
+    # Context WAS retrieved but the model still fell back -- flagged distinctly
+    # from a genuine no-information rejection so a dead Ollama service is visible.
+    assert row["generation_failed"] is True
+    assert row["faithfulness"] == "N/A"
+
+
+def test_evaluate_all_summarize_aggregates_across_question_set() -> None:
+    rows = [
+        {"answerable": True, "recall": 1.0, "precision": 1.0, "noisy": False, "answer_in_context": True, "context_chars": 50, "retrieval_ms": 10.0},
+        {"answerable": True, "recall": 0.0, "precision": 0.0, "noisy": True, "answer_in_context": False, "context_chars": 80, "retrieval_ms": 20.0},
+        {"answerable": False, "rejected": True, "context_chars": 0, "retrieval_ms": 5.0},
+    ]
+
+    summary = evaluate_all.summarize(rows, with_generation=False)
+
+    assert summary["answerable_cases"] == 2
+    assert summary["recall"] == 0.5
+    assert summary["precision"] == 0.5
+    assert summary["noisy_cases"] == 1
+    assert summary["no_info_rejected"] == "1/1"
+    assert "mean_generation_ms" not in summary
+
+
+def test_evaluate_all_summarize_reports_faithfulness_breakdown_when_requested() -> None:
+    rows = [
+        {"answerable": True, "recall": 1.0, "precision": 1.0, "noisy": False, "answer_in_context": True, "context_chars": 50, "retrieval_ms": 10.0, "generation_ms": 30.0, "faithfulness": "SUPPORTED", "generation_failed": False},
+        {"answerable": True, "recall": 1.0, "precision": 1.0, "noisy": False, "answer_in_context": True, "context_chars": 50, "retrieval_ms": 10.0, "generation_ms": 30.0, "faithfulness": "PARTIALLY_SUPPORTED", "generation_failed": False},
+    ]
+
+    summary = evaluate_all.summarize(rows, with_generation=True)
+
+    assert summary["faithfulness_checked"] == 2
+    assert summary["faithful_rate (SUPPORTED)"] == 0.5
+    assert summary["faithfulness_breakdown"] == {"SUPPORTED": 1, "PARTIALLY_SUPPORTED": 1}
+    assert "generation_failed" not in summary  # no rows flagged this run

@@ -198,6 +198,16 @@ Failed: 2
 Pass rate: 83.3%
 ```
 
+### Unified evaluation report
+
+`python evaluation/evaluate_all.py [--with-generation] [--details] [--json results.json]` runs the main evaluation cases and the probe questions through the real retrieval pipeline (hybrid search, reranking, and context expansion, exactly as the app uses it) and prints one consolidated report covering:
+
+- **precision / recall** -- share of retrieved passages from the expected source, and whether it was retrieved at all (built on the same methodology as `evaluate_retrieval.py`)
+- **faithfulness** -- with `--with-generation`, a real answer is generated for each question and scored `SUPPORTED` / `PARTIALLY_SUPPORTED` / `UNSUPPORTED` against the retrieved context using `check_faithfulness` (see Faithfulness verification above); a row where context was retrieved but the model still fell back to the no-information response is flagged separately as `generation_failed`, since that usually means Ollama is unreachable rather than a genuine no-information case
+- **latency** -- mean retrieval time always, mean generation time with `--with-generation`
+
+Without `--with-generation` it only exercises retrieval (no Ollama needed, fast). This is the single command to check overall pipeline health; `evaluate_retrieval.py`, `evaluate_reranking.py`, and `evaluate_faithfulness.py` remain available for the deeper, single-purpose comparisons they were built for (reranking before/after, the faithfulness checker's own calibration, etc.).
+
 ## Out-of-Scope Question Handling
 
 Vector search can return nearby chunks even when the documents do not contain an answer. The assistant therefore treats hybrid retrieval as a candidate set, checks that the selected chunks cover the question's material terms (including named entities), and only then calls Ollama. If the evidence is insufficient, it returns:
